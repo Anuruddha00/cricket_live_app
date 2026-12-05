@@ -57,7 +57,7 @@ async function loadAll(keepSel) {
   $("tsel").value = SEL;
   $("tname").value = TOURS.find(t => t.id === SEL).name;
   let m = await dbGet("matches");
-  if (!DB_URL) m = JSON.parse(localStorage.getItem(MK) || "{}");
+  if (!m) m = JSON.parse(localStorage.getItem(MK) || "{}");
   RECS = Object.values(m || {}).filter(x => x && (x.tid || "t0") === SEL).sort((p, q) => p.id - q.id);
 }
 
@@ -164,8 +164,8 @@ $("clr").onclick = async () => {
   ids.forEach(id => delete all[id]); localStorage.setItem(MK, JSON.stringify(all));
   const l = JSON.parse(localStorage.getItem(TOURS_KEY) || "{}"); delete l[SEL]; localStorage.setItem(TOURS_KEY, JSON.stringify(l));
   if (DB_URL) {
-    for (const id of ids) { try { await fetch(DB_URL + "/matches/" + id + ".json", { method: "DELETE" }); } catch (e) {} }
-    try { await fetch(DB_URL + "/tours/" + SEL + ".json", { method: "DELETE" }); } catch (e) {}
+    for (const id of ids) await dbDelete("matches/" + id);
+    await dbDelete("tours/" + SEL);
   }
   if (SEL === await getCurTour()) { localStorage.removeItem(CUR_KEY); await dbPut("currentTour", "t0"); }
   await loadAll(); render();

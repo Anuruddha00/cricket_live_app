@@ -40,10 +40,15 @@
   .pick { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:10px; }
   .act { display:flex; gap:8px; margin-top:16px; } .act button { flex:1; }
   .primary { background:var(--grass); color:#06140d; border-color:var(--grass); font-weight:700; }
+  #syncStatus { display:block; margin:0 0 10px; padding:7px 10px; border-radius:8px; background:var(--panel); color:var(--dim); font-size:.82rem; overflow-wrap:anywhere; }
+  #syncStatus[data-state="synced"] { color:#8ee0a8; }
+  #syncStatus[data-state="syncing"] { color:var(--amber); }
+  #syncStatus[data-state="error"] { color:#ff9292; }
 </style>
 </head>
 <body>
 <div class="dim" id="tn" style="margin-bottom:8px"></div>
+<div id="syncStatus" data-state="syncing">☁ Checking Firebase…</div>
 <div class="score" id="score">No match yet. Press "New match".</div>
 <div id="pending"></div>
 
@@ -216,14 +221,13 @@ const TK = "cricket_teams"; let TEAMS = [];
 const esc = x => String(x).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
 const team = n => TEAMS.find(t => t.name === n);
 async function loadTeams() {
-  let t = null;
-  if (DB_URL) { try { t = await (await fetch(DB_URL + "/teams.json")).json(); } catch (e) {} }
+  let t = await dbGet("teams");
   if (!t) { const l = localStorage.getItem(TK); t = l ? JSON.parse(l) : []; }
   TEAMS = (Array.isArray(t) ? t : Object.values(t)).filter(Boolean).map(x => ({ name: x.name, color: x.color || "#3fa66b", players: x.players || [] }));
 }
 async function saveTeams() {
   localStorage.setItem(TK, JSON.stringify(TEAMS));
-  if (DB_URL) { try { await fetch(DB_URL + "/teams.json", { method: "PUT", body: JSON.stringify(TEAMS) }); } catch (e) {} }
+  return dbPut("teams", TEAMS);
 }
 function teamForm() {
   const t = team($("t_sel").value);
@@ -400,8 +404,10 @@ $("f_save").onclick = async () => {
   S.motm = { team: p.team, name: p.name }; S.final = $("f_final").checked; S.archId = S.archId || Date.now(); S.tid = S.tid || CUR;
   const rec = { id: S.archId, tid: S.tid, date: new Date().toISOString(), S, motm: S.motm, final: S.final, outcome: outcome(S) };
   const all = JSON.parse(localStorage.getItem(MK) || "{}"); all[rec.id] = rec; localStorage.setItem(MK, JSON.stringify(all));
-  if (DB_URL) { try { await fetch(DB_URL + "/matches/" + rec.id + ".json", { method: "PUT", body: JSON.stringify(rec) }); } catch (e) { alert("Saved on this device only. Check the internet connection."); } }
-  await save(S); $("fm").close(); render();
+  const archiveSynced = DB_URL ? await dbPut("matches/" + rec.id, rec) : false;
+  const matchSynced = await save(S);
+  if (!archiveSynced || !matchSynced) alert("Match saved on this device, but Firebase did not confirm every cloud write. Check the sync status and Firebase Rules before relying on another device.");
+  $("fm").close(); render();
 };
 $("f_cancel").onclick = () => $("fm").close();
 $("fin").onclick = () => { if (S) openFin(); };

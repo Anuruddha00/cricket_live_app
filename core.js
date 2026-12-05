@@ -1,7 +1,7 @@
 // ---- SETUP: paste your Firebase Realtime Database URL, e.g.
 // "https://my-club-default-rtdb.asia-southeast1.firebasedatabase.app"
 // Leave "" to test locally (scorer + overlay in the same browser only).
-const DB_URL = "https://cricketapp-40810-default-rtdb.firebaseio.com".replace(/\/+$/, "");
+const DB_URL = "https://cricketapp-40810-default-rtdb.firebaseio.com";
 const KEY = "cricket_match";
 
 let BPO = 6; // balls per over, set per match
@@ -81,11 +81,44 @@ function summary(S) {
   return out;
 }
 
-// Save: always locally, and to Firebase when DB_URL is set.
+// Firebase REST helper. Every HTTP response is checked: fetch() does not
+// reject automatically for HTTP 400/401/403/404/500 responses.
+let syncState = "idle";
+function setSyncStatus(state, message) {
+  syncState = state;
+  const el = document.getElementById("syncStatus");
+  if (!el) return;
+  const labels = {
+    syncing: "☁ Syncing…",
+    synced: "✓ Firebase synced",
+    error: "⚠ Firebase sync failed",
+    local: "● Local mode"
+  };
+  el.textContent = message || labels[state] || "";
+  el.dataset.state = state;
+  el.title = state === "error" ? (message || "Firebase write failed") : "";
+}
+
+async function firebaseRequest(path, options = {}) {
+  if (!DB_URL) throw new Error("Firebase DB_URL is empty.");
+  const url = DB_URL.replace(/\/$/, "") + "/" + String(path).replace(/^\//, "") + ".json";
+  const headers = Object.assign({ "Content-Type": "application/json" }, options.headers || {});
+  const response = await fetch(url, Object.assign({}, options, { headers }));
+  const bodyText = await response.text();
+  if (!response.ok) {
+    let detail = bodyText;
+    try { const parsed = JSON.parse(bodyText); detail = parsed.error || bodyText; } catch (_) {}
+    throw new Error("Firebase HTTP " + response.status + " for /" + path + ": " + detail);
+  }
+  if (!bodyText) return null;
+  try { return JSON.parse(bodyText); } catch (_) { return bodyText; }
+}
+
+// Save locally first for recovery, then confirm the cloud write.
 let saveQueue = Promise.resolve();
 async function save(S) {
   const snapshot = JSON.stringify(S);
-  localStorage.setItem(KEY, snapshot); // durable local recovery before network sync
+  localStorage.setItem(KEY, snapshot);
   let archived = null;
   if (S.archId) {
     const all = JSON.parse(localStorage.getItem("cricket_matches") || "{}");
@@ -97,42 +130,55 @@ async function save(S) {
       localStorage.setItem("cricket_matches", JSON.stringify(all));
     }
   }
-  if (DB_URL) {
-    saveQueue = saveQueue.then(async () => {
-      await fetch(DB_URL + "/match.json", { method: "PUT", body: snapshot });
-      if (S.archId) {
-        let rec = archived;
-        if (!rec) {
-          try { rec = await (await fetch(DB_URL + "/matches/" + S.archId + ".json")).json(); } catch (e) {}
-        }
-        if (rec) {
-          rec.S = JSON.parse(snapshot);
-          rec.outcome = outcome(S);
-          await fetch(DB_URL + "/matches/" + S.archId + ".json", { method: "PUT", body: JSON.stringify(rec) });
-        }
+  if (!DB_URL) { setSyncStatus("local"); return false; }
+
+  setSyncStatus("syncing");
+  const job = saveQueue.then(async () => {
+    await firebaseRequest("match", { method: "PUT", body: snapshot });
+    if (S.archId) {
+      let rec = archived;
+      if (!rec) rec = await firebaseRequest("matches/" + S.archId);
+      if (rec) {
+        rec.S = JSON.parse(snapshot);
+        rec.outcome = outcome(S);
+        await firebaseRequest("matches/" + S.archId, { method: "PUT", body: JSON.stringify(rec) });
       }
-    }).catch(e => { console.warn("sync failed", e); });
-    await saveQueue;
+    }
+    return true;
+  });
+  saveQueue = job.catch(err => {
+    console.error("Firebase match sync failed:", err);
+    setSyncStatus("error", err.message);
+  });
+  try {
+    await job;
+    setSyncStatus("synced");
+    return true;
+  } catch (err) {
+    setSyncStatus("error", err.message);
+    return false;
   }
 }
 
-// Prefer the cloud copy, but recover the local snapshot if cloud data is absent or unavailable.
+// Cloud is authoritative when available; local storage is recovery only.
 async function load() {
   if (DB_URL) {
     try {
-      const response = await fetch(DB_URL + "/match.json", { cache: "no-store" });
-      if (!response.ok) throw new Error("Firebase read failed: " + response.status);
-      const cloud = await response.json();
-      // Ignore Firebase error objects or unrelated data; only accept a valid match snapshot.
-      if (cloud && Array.isArray(cloud.inns)) return cloud;
+      const cloud = await firebaseRequest("match");
+      if (cloud) {
+        localStorage.setItem(KEY, JSON.stringify(cloud));
+        setSyncStatus("synced");
+        return cloud;
+      }
+      setSyncStatus("synced", "✓ Firebase connected · no cloud match yet");
     } catch (e) {
-      console.warn("Could not load the live match from Firebase; trying local recovery.", e);
+      console.error("Firebase match load failed:", e);
+      setSyncStatus("error", e.message);
     }
-  }
+  } else setSyncStatus("local");
   const l = localStorage.getItem(KEY);
   return l ? JSON.parse(l) : null;
 }
-
 
 // ---- tournament stats ----
 const PTS = { run: 1, wicket: 25 };   // player-of-the-series points: change the weights here
@@ -201,8 +247,22 @@ function tournament(recs) {
 
 // ---- tournaments (each saved match belongs to one tournament) ----
 const TOURS_KEY = "cricket_tours", CUR_KEY = "cricket_cur_tour";
-async function dbGet(p) { if (!DB_URL) return null; try { return await (await fetch(DB_URL + "/" + p + ".json")).json(); } catch (e) { return null; } }
-async function dbPut(p, v) { if (DB_URL) { try { await fetch(DB_URL + "/" + p + ".json", { method: "PUT", body: JSON.stringify(v) }); } catch (e) {} } }
+async function dbGet(p) {
+  if (!DB_URL) return null;
+  try { return await firebaseRequest(p); }
+  catch (e) { console.error("Firebase read failed:", e); setSyncStatus("error", e.message); return null; }
+}
+async function dbPut(p, v) {
+  if (!DB_URL) { setSyncStatus("local"); return false; }
+  setSyncStatus("syncing");
+  try { await firebaseRequest(p, { method: "PUT", body: JSON.stringify(v) }); setSyncStatus("synced"); return true; }
+  catch (e) { console.error("Firebase write failed:", e); setSyncStatus("error", e.message); return false; }
+}
+async function dbDelete(p) {
+  if (!DB_URL) { setSyncStatus("local"); return false; }
+  try { await firebaseRequest(p, { method: "DELETE" }); setSyncStatus("synced"); return true; }
+  catch (e) { console.error("Firebase delete failed:", e); setSyncStatus("error", e.message); return false; }
+}
 async function getTours() {
   let t = await dbGet("tours");
   if (!t) { const l = localStorage.getItem(TOURS_KEY); t = l ? JSON.parse(l) : null; }
@@ -229,9 +289,9 @@ async function startTour(name) {
 // Clear the live match (and optionally the registered teams) when a new tournament starts.
 async function resetDetails(clearTeams) {
   localStorage.removeItem(KEY);
-  if (DB_URL) { try { await fetch(DB_URL + "/match.json", { method: "DELETE" }); } catch (e) {} }
+  if (DB_URL) await dbDelete("match");
   if (clearTeams) {
     localStorage.removeItem("cricket_teams");
-    if (DB_URL) { try { await fetch(DB_URL + "/teams.json", { method: "DELETE" }); } catch (e) {} }
+    if (DB_URL) await dbDelete("teams");
   }
 }
