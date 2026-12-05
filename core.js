@@ -1,7 +1,7 @@
 // ---- SETUP: paste your Firebase Realtime Database URL, e.g.
 // "https://my-club-default-rtdb.asia-southeast1.firebasedatabase.app"
 // Leave "" to test locally (scorer + overlay in the same browser only).
-const DB_URL = "https://livecricketapp-d3bd7-default-rtdb.firebaseio.com".replace(/\/+$/, "");
+const DB_URL = "https://cricketapp-40810-default-rtdb.firebaseio.com".replace(/\/+$/, "");
 const KEY = "cricket_match";
 
 let BPO = 6; // balls per over, set per match
